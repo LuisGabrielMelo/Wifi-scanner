@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import csv
 import html
+import http.client
 import io
 import json
 import logging
@@ -57,7 +58,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional, Sequence
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 
 logger = logging.getLogger("wifi_scanner")
 
@@ -111,6 +112,16 @@ def _recortar(texto: str, largo: int) -> str:
 
 def _primera_linea(texto: str) -> str:
     return next((ln.strip() for ln in texto.splitlines() if ln.strip()), "")
+
+
+def _limpiar(texto: str) -> str:
+    """Neutraliza caracteres de control y marcas bidi en textos que controla un tercero (SSID)."""
+    return "".join(
+        "\ufffd"
+        if unicodedata.category(c) == "Cc" or "\u202a" <= c <= "\u202e" or "\u2066" <= c <= "\u2069"
+        else c
+        for c in texto
+    )
 
 
 def _codepage_oem() -> str:
@@ -381,7 +392,7 @@ _PATRONES_INTERFAZ = {
 
 # Claves de `netsh wlan show profiles` / `show profile name=...`
 _RE_PERFIL_LISTADO = re.compile(
-    r"^(all user profile|user profile|perfil de todos los usuarios|perfil de usuario)$"
+    r"^(all user profile|(current )?user profile|perfil de todos los usuarios|perfil de usuario( actual)?)$"
 )
 _PATRONES_PERFIL = {
     "seguridad": re.compile(r"^(authentication|autenticaci.{0,3}n)$"),
@@ -537,7 +548,7 @@ class WiFiScanner:
             elif campo == "bssid":
                 actual.bssid = valor.lower()
             else:
-                setattr(actual, campo, valor)
+                setattr(actual, campo, _limpiar(valor))
         return interfaces
 
     def perfiles_guardados(self) -> list[PerfilGuardado]:
@@ -593,7 +604,7 @@ class WiFiScanner:
         ssid, auth, cifrado = SSID_OCULTO, "N/A", "N/A"
         ap: Optional[dict] = None
 
-        for linea in texto.splitlines():
+        for linea in texto.split("\n"):
             if ":" not in linea:
                 continue
             clave, valor = linea.split(":", 1)
@@ -603,7 +614,7 @@ class WiFiScanner:
                 if ap:
                     redes.append(RedWiFi(**ap))
                     ap = None
-                ssid = valor or SSID_OCULTO
+                ssid = _limpiar(valor) or SSID_OCULTO
                 auth = cifrado = "N/A"
             elif _RE_BSSID.match(clave):
                 if ap:
@@ -628,7 +639,11 @@ class WiFiScanner:
         if ap:
             redes.append(RedWiFi(**ap))
 
-        return sorted(redes, key=lambda r: r.señal, reverse=True)
+        # Con dos adaptadores Wi-Fi netsh repite cada AP: queda la lectura más fuerte.
+        unicas: dict[str, RedWiFi] = {}
+        for r in sorted(redes, key=lambda r: r.señal, reverse=True):
+            unicas.setdefault(r.bssid, r)
+        return list(unicas.values())
 
 
 # ──────────────────────────────────────────────
@@ -765,7 +780,14 @@ class Exportador:
         if not redes:
             logger.warning("No hay redes para exportar a CSV.")
             return False
-        filas = [r.to_dict() for r in redes]
+        # Los SSID los elige quien emite la red: se neutralizan las fórmulas de Excel/Calc.
+        filas = [
+            {
+                k: "'" + v if isinstance(v, str) and v.startswith(("=", "+", "-", "@", "\t", "\r")) else v
+                for k, v in r.to_dict().items()
+            }
+            for r in redes
+        ]
         buf = io.StringIO(newline="")
         writer = csv.DictWriter(buf, fieldnames=list(filas[0]), delimiter=sep)
         writer.writeheader()
@@ -787,6 +809,7 @@ class Exportador:
         archivo: str = "reporte.html",
         hallazgos: Optional[list["Hallazgo"]] = None,
         conexion: Optional[InfoConexion] = None,
+        todas: Optional[list[RedWiFi]] = None,
     ) -> bool:
         """
         Reporte HTML de un solo archivo (sin recursos externos). Los SSID los controla quien
@@ -827,7 +850,7 @@ class Exportador:
             )
 
         graficos = []
-        for banda, canales in sorted(AnalizadorCanales.analizar(redes).items()):
+        for banda, canales in sorted(AnalizadorCanales.analizar(todas or redes).items()):
             maximo = max(len(aps) for aps in canales.values())
             barras = "".join(
                 f"<div class='fila'><span class='lbl'>Canal {canal}</span>"
@@ -835,7 +858,7 @@ class Exportador:
                 f"<span>{len(aps)} AP</span></div>"
                 for canal, aps in sorted(canales.items())
             )
-            recom = AnalizadorCanales.recomendar_canal(redes, banda)
+            recom = AnalizadorCanales.recomendar_canal(todas or redes, banda)
             extra = f"<p>💡 Canal recomendado: <b>{recom}</b></p>" if recom is not None else ""
             graficos.append(f"<h3>{esc(banda)}</h3>{barras}{extra}")
 
@@ -1008,7 +1031,7 @@ class BaseOui:
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 datos = resp.read(MAX_OUI_BYTES + 1)
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
             logger.error("No se pudo descargar la base OUI: %s", e)
             return False
         if len(datos) > MAX_OUI_BYTES:
@@ -1506,13 +1529,13 @@ class Visualizador:
         print(f"  {C['gris']}{'Seguridad':<11} {'Nombre':<30} Conexión{C['reset']}")
         peligrosos = 0
         for p in sorted(perfiles, key=lambda x: x.nombre.lower()):
-            col = C["rojo"] if p.es_riesgoso else C["verde"]
+            col = C["rojo"] if p.es_riesgoso else C["amarillo" if p.nivel_seguridad == "Desconocida" else "verde"]
             aviso = ""
             if p.es_riesgoso and p.auto_conectar:
                 peligrosos += 1
                 aviso = f"  {C['rojo']}← se conecta sola a una red insegura{C['reset']}"
             print(
-                f"  {col}{p.nivel_seguridad:<11}{C['reset']} {_recortar(p.nombre, 30):<30} "
+                f"  {col}{p.nivel_seguridad:<11}{C['reset']} {_recortar(_limpiar(p.nombre), 30):<30} "
                 f"{'auto' if p.auto_conectar else 'manual'}{aviso}"
             )
         if peligrosos:
@@ -1589,7 +1612,7 @@ class Monitor:
                     if self.oui:
                         self.oui.aplicar(todas)
                     visibles = self.filtros.aplicar(todas)
-                    actual = {r.bssid: r for r in visibles}
+                    actual = {r.bssid: r for r in todas}
                     conexion = self.scanner.info_conexion()
                     conectado = conexion.bssid.lower() if conexion and conexion.conectado else None
 
@@ -1598,7 +1621,14 @@ class Monitor:
 
                     hay_alerta = False
                     if previo is not None:
-                        cambios = calcular_cambios(previo, actual)
+                        # Se siguen los AP que pasan el filtro ahora o antes: bajar de
+                        # --min-senal ya no se informa como «red perdida».
+                        ids = {r.bssid for r in visibles}
+                        ids |= {r.bssid for r in self.filtros.aplicar(list(previo.values()))}
+                        cambios = calcular_cambios(
+                            {b: r for b, r in previo.items() if b in ids},
+                            {b: r for b, r in actual.items() if b in ids},
+                        )
                         mostrar_cambios(cambios)
                         self._registrar_cambios(cambios)
                         hay_alerta = bool(cambios.nuevas or cambios.modificadas)
@@ -1611,9 +1641,10 @@ class Monitor:
                         if graves:
                             Auditor.mostrar(graves)
                         for h in graves:
-                            clave = h.titulo + "|" + ",".join(sorted(r.bssid for r in h.redes))
-                            if clave not in alertados:
-                                alertados.add(clave)
+                            tipo = re.sub(r"^\d+ ", "", h.titulo)  # sin el contador de AP
+                            claves = {f"{tipo}|{r.bssid}" for r in h.redes}
+                            if not claves <= alertados:
+                                alertados |= claves
                                 hay_alerta = True
                                 self._evento("hallazgo", severidad=h.severidad, titulo=h.titulo,
                                              bssids=sorted(r.bssid for r in h.redes))
@@ -1711,6 +1742,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         parser.error("--json no se puede combinar con --monitor")
     if args.linea_base and not args.auditoria:
         parser.error("--linea-base requiere --auditoria")
+    if len(args.csv_sep) != 1 or args.csv_sep in '\r\n"':
+        parser.error("--csv-sep debe ser un único carácter")
+    if args.monitor and (args.canales or args.guardar_linea_base or args.exportar_json
+                         or args.exportar_csv or args.exportar_html):
+        parser.error("--monitor no admite --canales, --guardar-linea-base ni --exportar-*")
 
     _configurar_consola(usar_color=not args.sin_color)
     logging.basicConfig(
@@ -1807,17 +1843,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.canales and not args.json:
         AnalizadorCanales.mostrar_mapa(todas)
 
+    guardados: list[bool] = []
     if args.guardar_linea_base:
         if not args.filtrar_ssid:
             logger.warning("Sin --filtrar-ssid se guardarán TODAS las redes visibles como confiables.")
-        LineaBase.guardar(redes, args.guardar_linea_base)
+        guardados.append(LineaBase.guardar(redes, args.guardar_linea_base))
 
     if args.exportar_json:
-        Exportador.a_json(redes, args.exportar_json)
+        guardados.append(Exportador.a_json(redes, args.exportar_json))
     if args.exportar_csv:
-        Exportador.a_csv(redes, args.exportar_csv, args.csv_sep)
+        guardados.append(Exportador.a_csv(redes, args.exportar_csv, args.csv_sep))
     if args.exportar_html:
-        Exportador.a_html(redes, args.exportar_html, hallazgos, conexion)
+        guardados.append(Exportador.a_html(redes, args.exportar_html, hallazgos, conexion, todas))
 
     if guardar and todas:
         guardar.guardar_escaneo(todas)
@@ -1825,8 +1862,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not todas:
         return 1
     if args.auditoria and hallazgos:
-        return Auditor.codigo_salida(hallazgos)
-    return 0
+        return Auditor.codigo_salida(hallazgos) or int(not all(guardados))
+    return int(not all(guardados))
 
 
 if __name__ == "__main__":
